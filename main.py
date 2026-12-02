@@ -398,7 +398,7 @@ async def show_packages(message: Message):
         return
 
     await callback.message.answer(
-    "💋 <b>የሀበሻ ቪዲዮዎችን ማየት ከፈለጉ፣</b>\n\n"
+    "💋  <b>የሀበሻ ቪዲዮዎችን ማየት ከፈለጉ፣</b>\n\n"
     "ከአራቱ ቻናሎች ውስጥ መቀላቀል የሚፈልጉትን ቻናል ይምረጡ።\n\n"
     "💰 ክፍያውን ከፈጸሙ በኋላ የቻናሉን መግቢያ ሊንክ ያገኛሉ።",
     reply_markup=package_keyboard()
