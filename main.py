@@ -5,7 +5,7 @@ import logging
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -15,94 +15,147 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
     KeyboardButton,
     InlineKeyboardMarkup,
-    InlineKeyboardButton
+    InlineKeyboardButton,
+    CopyTextButton,
 )
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 
-# ================ CONFIGURATION ================
+
+# =========================
+# SETTINGS
+# =========================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 ADMIN_IDS = {
     7555418802,
     7158230549,
-    7976705039
+    7976705039,
 }
 
-PAYMENT_NUMBER = "0932308875"
-PAYMENT_NAME = "ወጋዬ / Wagaye"
+TELEBIRR_NUMBER = "0932308875"
+TELEBIRR_NAME = "ወጋዬ / Wagaye"
 
-# Default database is local. Set DB_PATH to /var/data/payments.db
-# after attaching a Persistent Disk on Render.
 DB_PATH = os.getenv("DB_PATH", "payments.db")
 
 PACKAGES = {
-    "vip": {
+    "habeshan": {
         "name": "Habeshan VIP",
-        "price": "4,000 Birr",
-        "link": os.getenv("VIP_LINK", "")
+        "price": 4000,
+        "link": os.getenv("HABESHAN_VIP_LINK", ""),
     },
     "vvip": {
         "name": "Habeshan VVIP",
-        "price": "6,000 Birr",
-        "link": os.getenv("VVIP_LINK", "")
+        "price": 6000,
+        "link": os.getenv("HABESHAN_VVIP_LINK", ""),
     },
     "special": {
         "name": "Habeshan Special",
-        "price": "8,000 Birr",
-        "link": os.getenv("SPECIAL_LINK", "")
+        "price": 8000,
+        "link": os.getenv("HABESHAN_SPECIAL_LINK", ""),
     },
     "all": {
         "name": "All Channels",
-        "price": "10,000 Birr",
-        "link": os.getenv("ALL_LINK", "")
-    }
+        "price": 10000,
+        "link": os.getenv("ALL_CHANNELS_LINK", ""),
+    },
 }
 
-# ================ LOGGING ================
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is missing!")
+
+
+# =========================
+# LOGGING AND DATABASE
+# =========================
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# ================ DATABASE ================
-
 db_directory = os.path.dirname(DB_PATH)
-
 if db_directory:
     os.makedirs(db_directory, exist_ok=True)
 
 
-def get_db():
-    return sqlite3.connect(DB_PATH, timeout=30)
+def db_connect():
+    connection = sqlite3.connect(DB_PATH, timeout=30)
+    connection.row_factory = sqlite3.Row
+    return connection
 
 
-def init_database():
-    with get_db() as db:
+def init_db():
+    with db_connect() as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                age_confirmed INTEGER DEFAULT 0
+            )
+        """)
+
         db.execute("""
             CREATE TABLE IF NOT EXISTS payments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 username TEXT,
-                full_name TEXT,
-                package TEXT NOT NULL,
+                package_key TEXT NOT NULL,
+                package_name TEXT NOT NULL,
+                amount INTEGER NOT NULL,
+                receipt_file_id TEXT NOT NULL,
                 status TEXT DEFAULT 'pending',
-                created_at TEXT,
-                approved_by INTEGER
+                created_at TEXT NOT NULL,
+                processed_by INTEGER,
+                processed_at TEXT
             )
         """)
+
         db.commit()
 
 
-def create_payment(user_id, username, full_name, package):
-    with get_db() as db:
+def age_is_confirmed(user_id: int) -> bool:
+    with db_connect() as db:
+        row = db.execute(
+            "SELECT age_confirmed FROM users WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()
+
+    return bool(row and row["age_confirmed"] == 1)
+
+
+def confirm_age(user_id: int):
+    with db_connect() as db:
+        db.execute("""
+            INSERT INTO users (user_id, age_confirmed)
+            VALUES (?, 1)
+            ON CONFLICT(user_id)
+            DO UPDATE SET age_confirmed = 1
+        """, (user_id,))
+        db.commit()
+
+
+def create_payment(
+    user_id,
+    username,
+    package_key,
+    package_name,
+    amount,
+    receipt_file_id
+):
+    with db_connect() as db:
         cursor = db.execute("""
-            INSERT INTO payments
-            (user_id, username, full_name, package, status, created_at)
-            VALUES (?, ?, ?, ?, 'pending', ?)
+            INSERT INTO payments (
+                user_id, username, package_key,
+                package_name, amount, receipt_file_id,
+                status, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
         """, (
             user_id,
-            username or "",
-            full_name or "",
-            package,
+            username,
+            package_key,
+            package_name,
+            amount,
+            receipt_file_id,
             datetime.utcnow().isoformat()
         ))
 
@@ -111,438 +164,573 @@ def create_payment(user_id, username, full_name, package):
 
 
 def get_payment(payment_id):
-    with get_db() as db:
-        return db.execute("""
-            SELECT id, user_id, username, full_name,
-                   package, status, created_at, approved_by
-            FROM payments WHERE id = ?
-        """, (payment_id,)).fetchone()
+    with db_connect() as db:
+        return db.execute(
+            "SELECT * FROM payments WHERE id = ?",
+            (payment_id,)
+        ).fetchone()
 
 
-def process_payment(payment_id, status, admin_id):
+def process_payment(payment_id, admin_id, new_status):
     """
-    Atomic update: only one admin can process
-    a pending payment.
+    Atomic update: admin tokko qofti payment pending irratti
+    murtii kennuu danda'a.
     """
-    with get_db() as db:
+    with db_connect() as db:
         cursor = db.execute("""
             UPDATE payments
-            SET status = ?, approved_by = ?
+            SET status = ?,
+                processed_by = ?,
+                processed_at = ?
             WHERE id = ? AND status = 'pending'
-        """, (status, admin_id, payment_id))
+        """, (
+            new_status,
+            admin_id,
+            datetime.utcnow().isoformat(),
+            payment_id
+        ))
 
         db.commit()
         return cursor.rowcount == 1
 
 
-init_database()
+def mark_delivery_failed(payment_id):
+    with db_connect() as db:
+        db.execute("""
+            UPDATE payments
+            SET status = 'delivery_failed'
+            WHERE id = ? AND status = 'approved'
+        """, (payment_id,))
+        db.commit()
 
-# ================ BOT INITIALIZATION ================
 
-if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN environment variable is missing!")
+def retry_delivery(payment_id):
+    with db_connect() as db:
+        cursor = db.execute("""
+            UPDATE payments
+            SET status = 'approved'
+            WHERE id = ? AND status = 'delivery_failed'
+        """, (payment_id,))
+        db.commit()
+        return cursor.rowcount == 1
 
-bot = Bot(token=BOT_TOKEN)
+
+# =========================
+# BOT AND FSM
+# =========================
+
+bot = Bot(
+    token=BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+)
+
 dp = Dispatcher(storage=MemoryStorage())
 
 
-class PaymentState(StatesGroup):
-    waiting_receipt = State()
+class PaymentStates(StatesGroup):
+    waiting_for_receipt = State()
 
 
-# ================ MAIN KEYBOARD ================
+# =========================
+# KEYBOARDS
+# =========================
 
 main_keyboard = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="💸 ለመክፈል 💵")],
-        [KeyboardButton(text="💋 VIP ለመቀላቀል 🔞")]
+        [KeyboardButton(text="💋 VIP ለመቀላቀል 🔞")],
     ],
     resize_keyboard=True
 )
 
-age_keyboard = InlineKeyboardMarkup(
-    inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="18+ I confirm",
-                callback_data="age_yes"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="Under 18",
-                callback_data="age_no"
-            )
-        ]
-    ]
-)
 
-package_keyboard = InlineKeyboardMarkup(
-    inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="⭐ VIP - 4,000 Birr",
-                callback_data="pkg_vip"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="⭐ VVIP - 6,000 Birr",
-                callback_data="pkg_vvip"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="⭐ Special - 8,000 Birr",
-                callback_data="pkg_special"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="⭐ All Channels - 10,000 Birr",
-                callback_data="pkg_all"
-            )
-        ]
-    ]
-)
-
-
-# ================ START COMMAND ================
-
-@dp.message(CommandStart())
-async def start(message: Message, state: FSMContext):
-    await state.clear()
-
-    await message.answer(
-        "Welcome to our service! ❤️\n\n"
-        "This service is strictly for adults aged 18 or older.\n"
-        "Please confirm that you are at least 18 years old.",
-        reply_markup=age_keyboard
-    )
-
-
-@dp.callback_query(F.data == "age_yes")
-async def age_yes(callback: CallbackQuery):
-    await callback.message.answer(
-        "Welcome! ❤️\n\n"
-        "Choose the service you want:",
-        reply_markup=main_keyboard
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "age_no")
-async def age_no(callback: CallbackQuery):
-    await callback.message.answer(
-        "Sorry. This service is only for adults aged 18 or older."
-    )
-    await callback.answer()
-
-
-# ================ PAYMENT INFORMATION ================
-
-PAYMENT_TEXT = (
-    "✅ ቴሌ ብር / Telebirr\n\n"
-    f"👉 {PAYMENT_NUMBER}\n"
-    f"👉 ስም - {PAYMENT_NAME}\n\n"
-    "✅ ክፍያ ከፈጸሙ በኋላ ደረሰኝ "
-    "(Screenshot) በመላክ አገልግሎት ማግኘት ይችላሉ።\n\n"
-    "✅ ክፍያ ቅድሚያ ነው።\n"
-    "አገልግሎት የሚሰጠው ክፍያ ለፈጸሙ ብቻ ነው።\n\n"
-    "❌ ምንም ነገር በነፃ የለም።"
-)
-
-
-@dp.message(F.text == "💸 ለመክፈል 💵")
-async def payment_info(message: Message):
-    await message.answer(
-        PAYMENT_TEXT +
-        "\n\n💋 VIP package ለመምረጥ "
-        "የVIP ቁልፉን ይጫኑ።"
-    )
-
-
-# ================ VIP MENU ================
-
-@dp.message(F.text == "💋 VIP ለመቀላቀል 🔞")
-async def vip_menu(message: Message):
-    await message.answer(
-        "💋 VIP MEMBERSHIP\n\n"
-        "ከታች ያሉትን package ይምረጡ።\n\n"
-        "⭐ 1. Habeshan VIP — 4,000 Birr\n\n"
-        "⭐ 2. Habeshan VVIP — 6,000 Birr\n\n"
-        "⭐ 3. Habeshan Special — 8,000 Birr\n\n"
-        "⭐ 4. All Channels — 10,000 Birr\n\n"
-        "ክፍያ ከተረጋገጠ በኋላ "
-        "የመግቢያ ሊንክ ይላክልዎታል።",
-        reply_markup=package_keyboard
-    )
-
-
-# ================ PACKAGE SELECTION ================
-
-@dp.callback_query(F.data.startswith("pkg_"))
-async def select_package(callback: CallbackQuery, state: FSMContext):
-
-    package_id = callback.data.replace("pkg_", "", 1)
-    package = PACKAGES.get(package_id)
-
-    if not package:
-        await callback.answer("Invalid package.", show_alert=True)
-        return
-
-    await state.update_data(package=package_id)
-    await state.set_state(PaymentState.waiting_receipt)
-
-    await callback.message.answer(
-        f"✅ Package: {package['name']}\n"
-        f"💰 Price: {package['price']}\n\n"
-        f"✅ Telebirr: {PAYMENT_NUMBER}\n"
-        f"✅ Name: {PAYMENT_NAME}\n\n"
-        "ክፍያዎን ከፈጸሙ በኋላ "
-        "ደረሰኝ Screenshot እዚህ ይላኩ።\n\n"
-        "Admin ከማረጋገጡ በኋላ "
-        "የVIP መግቢያ ሊንክ ይላክልዎታል።"
-    )
-
-    await callback.answer()
-
-
-# ================ RECEIVE PAYMENT RECEIPT ================
-
-@dp.message(PaymentState.waiting_receipt, F.photo)
-async def receive_receipt(message: Message, state: FSMContext):
-
-    data = await state.get_data()
-    package_id = data.get("package")
-
-    if package_id not in PACKAGES:
-        await message.answer("Please select your package again.")
-        await state.clear()
-        return
-
-    package = PACKAGES[package_id]
-
-    payment_id = create_payment(
-        user_id=message.from_user.id,
-        username=message.from_user.username,
-        full_name=message.from_user.full_name,
-        package=package_id
-    )
-
-    caption = (
-        "💰 NEW PAYMENT RECEIPT\n\n"
-        f"🆔 Payment ID: {payment_id}\n"
-        f"👤 Name: {message.from_user.full_name}\n"
-        f"🆔 User ID: {message.from_user.id}\n"
-        f"📦 Package: {package['name']}\n"
-        f"💵 Price: {package['price']}\n\n"
-        "Please verify the actual payment in Telebirr."
-    )
-
-    admin_keyboard = InlineKeyboardMarkup(
+def age_keyboard():
+    return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✅ APPROVE",
-                    callback_data=f"approve_{payment_id}"
-                ),
+                    text="✅ I am 18 or older",
+                    callback_data="confirm_age"
+                )
+            ],
+            [
                 InlineKeyboardButton(
-                    text="❌ REJECT",
-                    callback_data=f"reject_{payment_id}"
+                    text="❌ I am under 18",
+                    callback_data="under_age"
                 )
             ]
         ]
     )
 
-    successful_notifications = 0
+
+def package_keyboard():
+    buttons = []
+
+    for key, package in PACKAGES.items():
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"{package['name']} — {package['price']:,} Birr",
+                callback_data=f"package:{key}"
+            )
+        ])
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def payment_keyboard():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📋 Copy Telebirr Number",
+                    copy_text=CopyTextButton(text=TELEBIRR_NUMBER)
+                )
+            ]
+        ]
+    )
+
+
+def admin_keyboard(payment_id):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ APPROVE",
+                    callback_data=f"approve:{payment_id}"
+                ),
+                InlineKeyboardButton(
+                    text="❌ REJECT",
+                    callback_data=f"reject:{payment_id}"
+                )
+            ]
+        ]
+    )
+
+
+def retry_keyboard(payment_id):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔁 Retry sending VIP link",
+                    callback_data=f"retry:{payment_id}"
+                )
+            ]
+        ]
+    )
+
+
+# =========================
+# COMMON CHECK
+# =========================
+
+async def require_age(message: Message):
+    if age_is_confirmed(message.from_user.id):
+        return True
+
+    await message.answer(
+        "🔞 <b>Adults Only — 18+</b>\n\n"
+        "This service is only for adults aged 18 or older.\n"
+        "By continuing, you confirm that you are at least 18 years old.",
+        reply_markup=age_keyboard()
+    )
+    return False
+
+
+# =========================
+# START
+# =========================
+
+@dp.message(CommandStart())
+async def start_handler(message: Message, state: FSMContext):
+    await state.clear()
+
+    if not age_is_confirmed(message.from_user.id):
+        await message.answer(
+            "🔞 <b>Welcome!</b>\n\n"
+            "This service is strictly for adults aged 18 or older.\n"
+            "Please confirm your age to continue.",
+            reply_markup=age_keyboard()
+        )
+        return
+
+    await message.answer(
+        "Welcome! Choose one of the buttons below.",
+        reply_markup=main_keyboard
+    )
+
+
+@dp.callback_query(F.data == "confirm_age")
+async def confirm_age_handler(callback: CallbackQuery):
+    confirm_age(callback.from_user.id)
+
+    await callback.message.edit_text(
+        "✅ Age confirmation received.\n\n"
+        "You can now use the service."
+    )
+
+    await callback.message.answer(
+        "Choose one of the buttons below.",
+        reply_markup=main_keyboard
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "under_age")
+async def under_age_handler(callback: CallbackQuery):
+    await callback.message.edit_text(
+        "❌ You cannot use this service because it is restricted "
+        "to people aged 18 or older."
+    )
+    await callback.answer()
+
+
+# =========================
+# PACKAGE SELECTION
+# =========================
+
+@dp.message(F.text.in_({
+    "💸 ለመክፈል 💵",
+    "💋 VIP ለመቀላቀል 🔞"
+}))
+async def show_packages(message: Message):
+    if not await require_age(message):
+        return
+
+    await message.answer(
+        "💎 <b>Choose your VIP package:</b>",
+        reply_markup=package_keyboard()
+    )
+
+
+@dp.callback_query(F.data.startswith("package:"))
+async def package_selected(callback: CallbackQuery, state: FSMContext):
+    if not age_is_confirmed(callback.from_user.id):
+        await callback.answer("Please confirm that you are 18 or older.", show_alert=True)
+        return
+
+    package_key = callback.data.split(":", 1)[1]
+    package = PACKAGES.get(package_key)
+
+    if not package:
+        await callback.answer("Invalid package.", show_alert=True)
+        return
+
+    if not package["link"]:
+        await callback.answer(
+            "This package is not configured yet. Please contact an admin.",
+            show_alert=True
+        )
+        return
+
+    await state.update_data(package_key=package_key)
+    await state.set_state(PaymentStates.waiting_for_receipt)
+
+    text = (
+        f"💎 <b>{package['name']}</b>\n"
+        f"💰 Amount: <b>{package['price']:,} Birr</b>\n\n"
+        f"📲 <b>Telebirr Payment Details</b>\n"
+        f"Number: <code>{TELEBIRR_NUMBER}</code>\n"
+        f"Account name: <b>{TELEBIRR_NAME}</b>\n\n"
+        "1. Send the exact amount using Telebirr.\n"
+        "2. Take a screenshot of your payment receipt.\n"
+        "3. Send the screenshot here.\n\n"
+        "⚠️ Your VIP link will be sent only after an admin verifies "
+        "your payment."
+    )
+
+    await callback.message.answer(
+        text,
+        reply_markup=payment_keyboard()
+    )
+    await callback.answer()
+
+
+# =========================
+# RECEIVE PAYMENT RECEIPT
+# =========================
+
+@dp.message(PaymentStates.waiting_for_receipt, F.photo)
+async def receive_receipt(message: Message, state: FSMContext):
+    if not age_is_confirmed(message.from_user.id):
+        await state.clear()
+        await require_age(message)
+        return
+
+    data = await state.get_data()
+    package_key = data.get("package_key")
+    package = PACKAGES.get(package_key)
+
+    if not package:
+        await state.clear()
+        await message.answer("Please select your package again.")
+        return
+
+    receipt_file_id = message.photo[-1].file_id
+
+    payment_id = create_payment(
+        user_id=message.from_user.id,
+        username=message.from_user.username or "",
+        package_key=package_key,
+        package_name=package["name"],
+        amount=package["price"],
+        receipt_file_id=receipt_file_id
+    )
+
+    await state.clear()
+
+    caption = (
+        "🧾 <b>NEW PAYMENT RECEIPT</b>\n\n"
+        f"Payment ID: <code>#{payment_id}</code>\n"
+        f"User ID: <code>{message.from_user.id}</code>\n"
+        f"Username: @{message.from_user.username or 'No username'}\n"
+        f"Package: <b>{package['name']}</b>\n"
+        f"Amount: <b>{package['price']:,} Birr</b>\n"
+        "Status: <b>PENDING</b>"
+    )
+
+    sent_count = 0
 
     for admin_id in ADMIN_IDS:
         try:
             await bot.send_photo(
                 chat_id=admin_id,
-                photo=message.photo[-1].file_id,
+                photo=receipt_file_id,
                 caption=caption,
-                reply_markup=admin_keyboard
+                reply_markup=admin_keyboard(payment_id)
             )
-            successful_notifications += 1
-
+            sent_count += 1
         except Exception:
-            logger.exception(
-                "Could not notify admin %s", admin_id
-            )
+            logger.exception("Could not notify admin %s", admin_id)
 
-    if successful_notifications == 0:
-        # Do not leave a payment waiting without informing the user.
+    if sent_count == 0:
         await message.answer(
-            "⚠️ Admin notification failed. "
-            "Please contact support and try again later."
+            "⚠️ Your receipt was saved, but the admin team could not be "
+            "notified. Please contact an admin."
         )
         return
 
     await message.answer(
-        "✅ ደረሰኝዎ ተቀብለናል።\n\n"
-        "Admin ክፍያዎን እያረጋገጠ ነው።\n"
-        "እባክዎ ይጠብቁ።"
+        "✅ <b>Your payment receipt has been submitted.</b>\n\n"
+        "Our admin team will verify the payment. "
+        "Your VIP link will be sent after approval."
     )
 
-    await state.clear()
 
-
-@dp.message(PaymentState.waiting_receipt)
-async def receipt_not_photo(message: Message):
+@dp.message(PaymentStates.waiting_for_receipt)
+async def receipt_must_be_photo(message: Message):
     await message.answer(
-        "እባክዎ Screenshot ደረሰኝን "
-        "akka PHOTO ergaa."
+        "📸 Please send your payment receipt as a photo screenshot."
     )
 
 
-# ================ ADMIN APPROVAL ================
+# =========================
+# ADMIN APPROVE
+# =========================
 
-@dp.callback_query(F.data.startswith("approve_"))
+@dp.callback_query(F.data.startswith("approve:"))
 async def approve_payment(callback: CallbackQuery):
-
     if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer(
-            "You are not authorized.",
-            show_alert=True
-        )
+        await callback.answer("You are not authorized.", show_alert=True)
         return
 
-    payment_id = int(callback.data.split("_", 1)[1])
+    payment_id = int(callback.data.split(":")[1])
     payment = get_payment(payment_id)
 
     if not payment:
         await callback.answer("Payment not found.", show_alert=True)
         return
 
-    if payment[5] != "pending":
-        await callback.answer(
-            "This payment was already processed.",
-            show_alert=True
-        )
-        return
-
-    package = PACKAGES.get(payment[4])
+    package = PACKAGES.get(payment["package_key"])
 
     if not package or not package["link"]:
         await callback.answer(
-            "VIP link is not configured in Render.",
+            "VIP link is missing from the environment settings.",
             show_alert=True
         )
         return
 
-    # Verify that only one admin can approve.
-    if not process_payment(
-        payment_id, "approved", callback.from_user.id
-    ):
+    updated = process_payment(
+        payment_id,
+        callback.from_user.id,
+        "approved"
+    )
+
+    if not updated:
         await callback.answer(
-            "Another admin already processed this payment.",
+            "This payment has already been processed by an admin.",
             show_alert=True
         )
         return
 
     try:
         await bot.send_message(
-            chat_id=payment[1],
+            chat_id=payment["user_id"],
             text=(
-                "✅ YOUR PAYMENT HAS BEEN APPROVED!\n\n"
-                f"📦 Package: {package['name']}\n"
-                f"💰 Price: {package['price']}\n\n"
-                "🔗 Your VIP access link:\n"
+                "🎉 <b>Your payment has been approved!</b>\n\n"
+                f"Package: <b>{payment['package_name']}</b>\n"
+                f"Amount: <b>{payment['amount']:,} Birr</b>\n\n"
+                f"🔗 <b>Your VIP invitation link:</b>\n"
                 f"{package['link']}\n\n"
-                "Thank you! ❤️"
+                "Please keep this link private."
             )
         )
 
         await callback.message.edit_caption(
             caption=(
-                "✅ PAYMENT APPROVED\n\n"
-                f"Payment ID: {payment_id}\n"
-                f"Package: {package['name']}\n"
-                f"Approved by: {callback.from_user.full_name}"
+                f"{callback.message.caption}\n\n"
+                f"✅ APPROVED by admin {callback.from_user.id}"
             ),
             reply_markup=None
         )
 
-        await callback.answer("Payment approved!")
+        await callback.answer("Payment approved and link sent.")
 
     except Exception:
-        logger.exception("Could not send approval to user")
-        await callback.answer(
-            "Payment approved, but user notification failed.",
-            show_alert=True
+        logger.exception("VIP link delivery failed for payment %s", payment_id)
+        mark_delivery_failed(payment_id)
+
+        await callback.message.answer(
+            f"⚠️ Payment #{payment_id} was approved, but the VIP link "
+            "could not be delivered. Use the retry button after checking "
+            "that the user has started the bot.",
+            reply_markup=retry_keyboard(payment_id)
         )
+        await callback.answer("Approved, but link delivery failed.", show_alert=True)
 
 
-# ================ ADMIN REJECTION ================
+# =========================
+# ADMIN REJECT
+# =========================
 
-@dp.callback_query(F.data.startswith("reject_"))
+@dp.callback_query(F.data.startswith("reject:"))
 async def reject_payment(callback: CallbackQuery):
-
     if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer(
-            "You are not authorized.",
-            show_alert=True
-        )
+        await callback.answer("You are not authorized.", show_alert=True)
         return
 
-    payment_id = int(callback.data.split("_", 1)[1])
+    payment_id = int(callback.data.split(":")[1])
     payment = get_payment(payment_id)
 
     if not payment:
         await callback.answer("Payment not found.", show_alert=True)
         return
 
-    if payment[5] != "pending":
-        await callback.answer(
-            "This payment was already processed.",
-            show_alert=True
-        )
-        return
+    updated = process_payment(
+        payment_id,
+        callback.from_user.id,
+        "rejected"
+    )
 
-    if not process_payment(
-        payment_id, "rejected", callback.from_user.id
-    ):
+    if not updated:
         await callback.answer(
-            "Another admin already processed this payment.",
+            "This payment has already been processed.",
             show_alert=True
         )
         return
 
     try:
         await bot.send_message(
-            chat_id=payment[1],
+            chat_id=payment["user_id"],
             text=(
-                "❌ Your payment could not be verified.\n\n"
-                "Please contact the administrator."
+                "❌ <b>Your payment was not approved.</b>\n\n"
+                "Please contact the admin team if you believe this "
+                "decision was made by mistake."
             )
         )
+    except Exception:
+        logger.exception("Could not notify user about rejected payment.")
 
+    try:
         await callback.message.edit_caption(
             caption=(
-                "❌ PAYMENT REJECTED\n\n"
-                f"Payment ID: {payment_id}\n"
-                f"Rejected by: {callback.from_user.full_name}"
+                f"{callback.message.caption}\n\n"
+                f"❌ REJECTED by admin {callback.from_user.id}"
             ),
             reply_markup=None
         )
+    except Exception:
+        pass
 
-        await callback.answer("Payment rejected!")
+    await callback.answer("Payment rejected.")
+
+
+# =========================
+# RETRY VIP LINK DELIVERY
+# =========================
+
+@dp.callback_query(F.data.startswith("retry:"))
+async def retry_link(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("You are not authorized.", show_alert=True)
+        return
+
+    payment_id = int(callback.data.split(":")[1])
+    payment = get_payment(payment_id)
+
+    if not payment:
+        await callback.answer("Payment not found.", show_alert=True)
+        return
+
+    if payment["status"] != "delivery_failed":
+        await callback.answer("This payment is not awaiting delivery retry.", show_alert=True)
+        return
+
+    package = PACKAGES.get(payment["package_key"])
+
+    if not package or not package["link"]:
+        await callback.answer("VIP link is not configured.", show_alert=True)
+        return
+
+    if not retry_delivery(payment_id):
+        await callback.answer("Could not retry this payment.", show_alert=True)
+        return
+
+    try:
+        await bot.send_message(
+            chat_id=payment["user_id"],
+            text=(
+                "🎉 <b>Your payment has been approved!</b>\n\n"
+                f"Package: <b>{payment['package_name']}</b>\n"
+                f"🔗 Your VIP invitation link:\n{package['link']}"
+            )
+        )
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.answer("VIP link sent successfully.")
 
     except Exception:
-        logger.exception("Could not notify user about rejection")
-        await callback.answer("Payment rejected.")
+        logger.exception("Retry delivery failed for payment %s", payment_id)
+        mark_delivery_failed(payment_id)
+        await callback.answer(
+            "Delivery failed again. Check whether the user has started the bot.",
+            show_alert=True
+        )
 
 
-# ================ RUN BOT ================
+# =========================
+# CANCEL
+# =========================
+
+@dp.message(Command("cancel"))
+async def cancel_handler(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "Your current process has been cancelled.",
+        reply_markup=main_keyboard
+    )
+
+
+# =========================
+# MAIN
+# =========================
 
 async def main():
+    init_db()
 
-    logger.info("Starting @Ethio_sexsbot")
-
+    # Remove an old webhook before polling.
     await bot.delete_webhook(drop_pending_updates=True)
 
+    logger.info("Bot is starting...")
     await dp.start_polling(bot)
 
 
