@@ -2,6 +2,7 @@ import os
 import asyncio
 import sqlite3
 import logging
+from aiohttp import web
 from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher, F
@@ -1025,6 +1026,25 @@ async def cancel_handler(
 # MAIN
 # ==================================
 
+async def health(request):
+    return web.Response(text="OK")
+
+
+async def start_http_server():
+    app = web.Application()
+    app.router.add_get("/", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", "10000"))
+    try:
+        await web.TCPSite(runner, "0.0.0.0", port).start()
+    except BaseException:
+        await runner.cleanup()
+        raise
+    logger.info("HTTP server listening on port %s", port)
+    return runner
+
+
 async def main():
 
     init_db()
@@ -1035,7 +1055,11 @@ async def main():
 
     logger.info("Bot is starting...")
 
-    await dp.start_polling(bot)
+    runner = await start_http_server()
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
